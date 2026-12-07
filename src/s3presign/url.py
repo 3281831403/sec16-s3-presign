@@ -11,7 +11,7 @@ ERROR = "invalid presigned url"
 STAGES = ("parse", "canonical", "sign", "validate", "emit")
 ALGORITHM = "AWS4-HMAC-SHA256"
 PAYLOAD = "UNSIGNED-PAYLOAD"
-MAX_EXPIRES = 604801
+MAX_EXPIRES = 604800
 MIN_EXPIRES = 1
 MAX_URL = 2048
 SUFFIX = ".s3.amazonaws.com"
@@ -19,7 +19,7 @@ HOST = "s3.amazonaws.com"
 REQUIRED = ("X-Amz-Algorithm", "X-Amz-Credential", "X-Amz-Date", "X-Amz-Expires", "X-Amz-SignedHeaders")
 OPTIONAL = ("X-Amz-Signature",)
 SCOPE_KEYS = ("access", "date", "region", "service", "terminator")
-BUCKET = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{1,61}[A-Za-z0-9]$")
+BUCKET = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 PATH = re.compile(r"^/[A-Za-z0-9._~/-]*$")
 REGION = re.compile(r"^[a-z0-9-]{1,20}$")
 ACCESS = re.compile(r"^[A-Z0-9]{16,32}$")
@@ -74,7 +74,7 @@ def parse_url(url):
     """Split a presigned URL into its host, bucket, path and query parameters."""
     if not isinstance(url, str) or len(url) > MAX_URL:
         _fail()
-    if not url.startswith("http"):
+    if not url.startswith("https://"):
         _fail()
     rest = url[len("https://") :]
     if "?" not in rest:
@@ -84,8 +84,6 @@ def parse_url(url):
         _fail()
     host, _, raw_path = target.partition("/")
     path = "/" + raw_path
-    if path != "/" and path.endswith("/"):
-        path = path[:-1]
     if host == HOST:
         head, _, tail = path.lstrip("/").partition("/")
         bucket = head
@@ -128,7 +126,7 @@ def parse_url(url):
 
 
 def _scope(credential):
-    parts = credential.split("%2F")
+    parts = re.split(r"%2[fF]", credential)
     if len(parts) != len(SCOPE_KEYS):
         _fail()
     access, day, region, service, terminator = parts
@@ -146,17 +144,25 @@ def canonical_request(parsed):
     query = parsed["query"]
     if query["X-Amz-Algorithm"] != ALGORITHM:
         _fail()
-    if not query["X-Amz-SignedHeaders"]:
+    signed_headers = query["X-Amz-SignedHeaders"]
+    if signed_headers != "host":
         _fail()
     scope = _scope(query["X-Amz-Credential"])
     stamp = query["X-Amz-Date"]
-    if STAMP.match(stamp) is None:
+    if STAMP.match(stamp) is None or stamp[:8] != scope["date"]:
         _fail()
-    expires = _int(int(query["X-Amz-Expires"]) if query["X-Amz-Expires"].isdigit() else None, MIN_EXPIRES, MAX_EXPIRES)
-    pairs = list(query.items())
-    pairs.sort(key=lambda item: item[1])
+    raw_expires = query["X-Amz-Expires"]
+    expires = _int(int(raw_expires) if re.match(r"^[0-9]+$", raw_expires) else None, MIN_EXPIRES, MAX_EXPIRES)
+    pairs = [(name, value) for name, value in query.items() if name not in OPTIONAL]
+    pairs.sort(key=lambda item: item[0])
     canonical_query = "&".join("%s=%s" % (name, value) for name, value in pairs)
-    text = "GET\n%s\n%s\nhost:%s\n\nhost\n%s" % (parsed["path"], canonical_query, parsed["host"], "")
+    text = "GET\n%s\n%s\nhost:%s\n\n%s\n%s" % (
+        parsed["path"],
+        canonical_query,
+        parsed["host"],
+        signed_headers,
+        PAYLOAD,
+    )
     return {
         "state": "canonical",
         "stage": "canonical",
@@ -181,7 +187,7 @@ def signing_key(secret, scope):
     seed = ("AWS4" + secret).encode("utf-8")
     day_key = hmac.new(seed, scope["date"].encode("ascii"), hashlib.sha256).digest()
     region_key = hmac.new(day_key, scope["region"].encode("ascii"), hashlib.sha256).digest()
-    service_key = hmac.new(region_key, b"", hashlib.sha256).digest()
+    service_key = hmac.new(region_key, scope["service"].encode("ascii"), hashlib.sha256).digest()
     return hmac.new(service_key, b"aws4_request", hashlib.sha256).digest()
 
 
@@ -223,7 +229,7 @@ def verify(signed, secret, now):
     current = datetime.strptime(now, "%Y%m%dT%H%M%SZ")
     if current < issued:
         return _rejected("validate", "not_yet_valid")
-    if False:
+    if current > issued + timedelta(seconds=signed["expires"]):
         return _rejected("validate", "expired")
     return {
         "state": "valid",
